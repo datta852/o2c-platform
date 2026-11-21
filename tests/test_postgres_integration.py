@@ -7,10 +7,15 @@ from decimal import Decimal
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, make_url, text
+from sqlalchemy import create_engine, event, make_url, text
 from sqlalchemy.orm import sessionmaker
 
-from database import get_db
+from database import (
+    CreditApprovalAuditDB,
+    CreditApprovalRequestDB,
+    SalesOrderDB,
+    get_db,
+)
 from main import app
 
 
@@ -274,6 +279,56 @@ class PostgreSQLAPITests(unittest.TestCase):
 
         self.assertEqual(order["order_status"], "BLOCKED")
 
+    def test_blocked_order_automatically_creates_approval_request_and_audit(self):
+        customer = self.create_customer(Decimal("100.00"))
+        self.create_order(customer["id"], Decimal("90.00"))
+
+        order = self.create_order(customer["id"], Decimal("20.00"))
+
+        self.assertEqual(order["order_status"], "BLOCKED")
+        with self.Session() as db:
+            requests = db.query(CreditApprovalRequestDB).filter_by(
+                order_id=order["order_id"]
+            ).all()
+            self.assertEqual(len(requests), 1)
+            approval = requests[0]
+            self.assertEqual(approval.customer_id, customer["id"])
+            self.assertEqual(approval.requested_amount, Decimal("20.00"))
+            self.assertEqual(approval.existing_exposure, Decimal("90.00"))
+            self.assertEqual(approval.projected_exposure, Decimal("110.00"))
+            self.assertEqual(approval.approval_status, "PENDING")
+            self.assertIsNotNone(approval.requested_at)
+
+            audits = db.query(CreditApprovalAuditDB).filter_by(
+                approval_id=approval.approval_id
+            ).all()
+            self.assertEqual(len(audits), 1)
+            audit = audits[0]
+            self.assertEqual(audit.action, "REQUEST_CREATED")
+            self.assertIsNone(audit.previous_status)
+            self.assertEqual(audit.new_status, "PENDING")
+            self.assertIsNone(audit.performed_by)
+            self.assertIn("exceeds customer credit limit", audit.reason)
+            self.assertIsNotNone(audit.occurred_at)
+
+    def test_open_order_does_not_create_credit_approval_records(self):
+        customer = self.create_customer(Decimal("1000.00"))
+
+        order = self.create_order(customer["id"], Decimal("500.00"))
+
+        self.assertEqual(order["order_status"], "OPEN")
+        with self.Session() as db:
+            self.assertEqual(db.query(CreditApprovalRequestDB).filter_by(
+                order_id=order["order_id"]
+            ).count(), 0)
+            self.assertEqual(
+                db.query(CreditApprovalAuditDB)
+                .join(CreditApprovalRequestDB)
+                .filter(CreditApprovalRequestDB.order_id == order["order_id"])
+                .count(),
+                0,
+            )
+
     def test_client_order_status_cannot_override_credit_decision(self):
         customer = self.create_customer(Decimal("100.00"))
 
@@ -514,3 +569,186 @@ class PostgreSQLAPITests(unittest.TestCase):
                 {"email": payload["email"]},
             ).scalar_one()
         self.assertEqual(persisted_count, 0)
+
+    def create_blocked_order_and_approval(self):
+        customer = self.create_customer("0.00")
+        order = self.create_order(customer["id"], Decimal("125.00"))
+        self.assertEqual(order["order_status"], "BLOCKED")
+        with self.Session() as db:
+            approval = db.query(CreditApprovalRequestDB).filter_by(
+                order_id=order["order_id"]
+            ).one()
+            return customer, order, approval.approval_id
+
+    def decision_payload(self, reviewed_by="pg-finance-reviewer", reason="Reviewed request"):
+        return {"reviewed_by": reviewed_by, "decision_reason": reason}
+
+    def test_credit_approval_api_approves_order_and_duplicate_review_conflicts(self):
+        _, order, approval_id = self.create_blocked_order_and_approval()
+
+        response = self.client.post(
+            f"/credit-approvals/{approval_id}/approve",
+            json={
+                **self.decision_payload(),
+                "approval_status": "REJECTED",
+                "order_status": "CANCELLED",
+                "customer_id": 999999,
+            },
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["approval_status"], "APPROVED")
+        self.assertEqual(response.json()["reviewed_by"], "pg-finance-reviewer")
+        self.assertIsNotNone(response.json()["reviewed_at"])
+
+        order_response = self.client.get(f"/orders/{order['order_id']}")
+        self.assertEqual(order_response.status_code, 200, order_response.text)
+        self.assertEqual(order_response.json()["order_status"], "PROCESSED")
+        duplicate = self.client.post(
+            f"/credit-approvals/{approval_id}/reject",
+            json=self.decision_payload(),
+        )
+        self.assertEqual(duplicate.status_code, 409, duplicate.text)
+
+        with self.Session() as db:
+            audits = db.query(CreditApprovalAuditDB).filter_by(
+                approval_id=approval_id
+            ).all()
+            self.assertEqual(len(audits), 2)  # initial request plus decision
+            decision_audit = next(audit for audit in audits if audit.action == "APPROVED")
+            self.assertEqual(decision_audit.previous_status, "PENDING")
+            self.assertEqual(decision_audit.new_status, "APPROVED")
+            self.assertEqual(decision_audit.performed_by, "pg-finance-reviewer")
+
+    def test_credit_approval_api_rejects_order_and_records_audit(self):
+        _, order, approval_id = self.create_blocked_order_and_approval()
+
+        response = self.client.post(
+            f"/credit-approvals/{approval_id}/reject",
+            json=self.decision_payload(reason="Credit terms declined"),
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["approval_status"], "REJECTED")
+        rejected_order = self.client.get(f"/orders/{order['order_id']}")
+        self.assertEqual(rejected_order.status_code, 200, rejected_order.text)
+        self.assertEqual(rejected_order.json()["order_status"], "CANCELLED")
+
+        with self.Session() as db:
+            audit = db.query(CreditApprovalAuditDB).filter_by(
+                approval_id=approval_id,
+                action="REJECTED",
+            ).one()
+            self.assertEqual(audit.previous_status, "PENDING")
+            self.assertEqual(audit.new_status, "REJECTED")
+            self.assertEqual(audit.reason, "Credit terms declined")
+
+    def test_credit_approval_audit_failure_rolls_back_decision(self):
+        _, order, approval_id = self.create_blocked_order_and_approval()
+
+        def reject_audit_insert(session, flush_context, instances):
+            if any(isinstance(item, CreditApprovalAuditDB) for item in session.new):
+                raise RuntimeError("forced PostgreSQL audit insertion failure")
+
+        original_override = app.dependency_overrides[get_db]
+
+        def failing_get_db():
+            session = self.Session()
+            event.listen(session, "before_flush", reject_audit_insert)
+            try:
+                yield session
+            finally:
+                event.remove(session, "before_flush", reject_audit_insert)
+                session.close()
+
+        app.dependency_overrides[get_db] = failing_get_db
+        client = TestClient(app, raise_server_exceptions=False)
+        try:
+            response = client.post(
+                f"/credit-approvals/{approval_id}/approve",
+                json=self.decision_payload(),
+            )
+        finally:
+            client.close()
+            app.dependency_overrides[get_db] = original_override
+
+        self.assertEqual(response.status_code, 500)
+        with self.Session() as db:
+            approval = db.query(CreditApprovalRequestDB).filter_by(
+                approval_id=approval_id
+            ).one()
+            db_order = db.get(SalesOrderDB, order["order_id"])
+            self.assertEqual(approval.approval_status, "PENDING")
+            self.assertEqual(db_order.order_status, "BLOCKED")
+            self.assertEqual(db.query(CreditApprovalAuditDB).filter_by(
+                approval_id=approval_id,
+                action="APPROVED",
+            ).count(), 0)
+
+    def test_credit_approval_reads_list_filter_detail_and_missing(self):
+        customer, order, approval_id = self.create_blocked_order_and_approval()
+        _, second_order, pending_approval_id = (
+            self.create_blocked_order_and_approval()
+        )
+
+        decision = self.client.post(
+            f"/credit-approvals/{approval_id}/approve",
+            json=self.decision_payload(reason="Approved for read API coverage"),
+        )
+        self.assertEqual(decision.status_code, 200, decision.text)
+
+        all_requests = self.client.get("/credit-approvals/")
+        self.assertEqual(all_requests.status_code, 200, all_requests.text)
+        listed_ids = [item["approval_id"] for item in all_requests.json()]
+        self.assertIn(approval_id, listed_ids)
+        self.assertIn(pending_approval_id, listed_ids)
+
+        approved = self.client.get(
+            "/credit-approvals/", params={"approval_status": "APPROVED"}
+        )
+        pending = self.client.get(
+            "/credit-approvals/", params={"approval_status": "PENDING"}
+        )
+        invalid_status = self.client.get(
+            "/credit-approvals/", params={"approval_status": "IN_REVIEW"}
+        )
+        invalid_limit = self.client.get(
+            "/credit-approvals/", params={"limit": 101}
+        )
+        self.assertEqual(approved.status_code, 200, approved.text)
+        self.assertEqual(pending.status_code, 200, pending.text)
+        self.assertEqual(invalid_status.status_code, 422, invalid_status.text)
+        self.assertEqual(invalid_limit.status_code, 422, invalid_limit.text)
+        self.assertIn(approval_id, [item["approval_id"] for item in approved.json()])
+        self.assertNotIn(approval_id, [item["approval_id"] for item in pending.json()])
+        self.assertIn(
+            pending_approval_id,
+            [item["approval_id"] for item in pending.json()],
+        )
+
+        detail_response = self.client.get(f"/credit-approvals/{approval_id}")
+        self.assertEqual(detail_response.status_code, 200, detail_response.text)
+        detail = detail_response.json()
+        self.assertEqual(detail["approval_status"], "APPROVED")
+        self.assertEqual(detail["sales_order"]["order_id"], order["order_id"])
+        self.assertEqual(detail["customer"]["id"], customer["id"])
+        self.assertNotIn("credit_limit", detail["customer"])
+        self.assertEqual(
+            [audit["action"] for audit in detail["audit_history"]],
+            ["REQUEST_CREATED", "APPROVED"],
+        )
+        self.assertEqual(detail["audit_history"][0]["new_status"], "PENDING")
+        self.assertEqual(detail["audit_history"][1]["new_status"], "APPROVED")
+
+        missing = self.client.get("/credit-approvals/987654321")
+        self.assertEqual(missing.status_code, 404)
+
+        with self.Session() as db:
+            self.assertEqual(
+                db.query(CreditApprovalRequestDB).filter_by(
+                    approval_id=pending_approval_id
+                ).one().approval_status,
+                "PENDING",
+            )
+            self.assertEqual(
+                db.get(SalesOrderDB, second_order["order_id"]).order_status,
+                "BLOCKED",
+            )

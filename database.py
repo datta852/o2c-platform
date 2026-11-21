@@ -1,6 +1,6 @@
 import os
 
-from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, create_engine,Column,Integer,String,Numeric,ForeignKey,UniqueConstraint, event
+from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, create_engine,Column,Integer,String,Numeric,ForeignKey,UniqueConstraint, Text, event
 from sqlalchemy.orm import declarative_base,sessionmaker
 
 DATABASE_URL=os.getenv("DATABASE_URL", "sqlite:///./o2c.db")
@@ -40,6 +40,38 @@ class SalesOrderDB(Base):
     order_amount=Column(Numeric(15,2),nullable=False)
     order_status=Column(String,nullable=False)
     __table_args__=(CheckConstraint("order_amount > 0",name="ck_orders_amount_positive"),)
+
+class CreditApprovalRequestDB(Base):
+
+    __tablename__="CreditApprovalRequests"
+
+    approval_id=Column(Integer,primary_key=True,index=True)
+    order_id=Column(Integer,ForeignKey("Salesorders.order_id"),nullable=False)
+    customer_id=Column(Integer,ForeignKey("Customers.id"),nullable=False)
+    requested_amount=Column(Numeric(15,2),nullable=False)
+    existing_exposure=Column(Numeric(15,2),nullable=False)
+    projected_exposure=Column(Numeric(15,2),nullable=False)
+    approval_status=Column(String,nullable=False,default="PENDING",server_default="PENDING")
+    requested_at=Column(DateTime,nullable=False)
+    reviewed_at=Column(DateTime,nullable=True)
+    reviewed_by=Column(String,nullable=True)
+    decision_reason=Column(Text,nullable=True)
+    __table_args__=(
+        UniqueConstraint("order_id",name="uq_credit_approval_requests_order"),
+    )
+
+class CreditApprovalAuditDB(Base):
+
+    __tablename__="CreditApprovalAudits"
+
+    audit_id=Column(Integer,primary_key=True,index=True)
+    approval_id=Column(Integer,ForeignKey("CreditApprovalRequests.approval_id"),nullable=False)
+    action=Column(String,nullable=False)
+    previous_status=Column(String,nullable=True)
+    new_status=Column(String,nullable=False)
+    performed_by=Column(String,nullable=True)
+    reason=Column(Text,nullable=True)
+    occurred_at=Column(DateTime,nullable=False)
 
 class InvoiceDB(Base):
 

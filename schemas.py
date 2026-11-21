@@ -3,7 +3,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 Money = Annotated[Decimal, Field(max_digits=15, decimal_places=2)]
 NonNegativeMoney = Annotated[Money, Field(ge=0)]
@@ -44,6 +44,23 @@ class ReconciliationStatus(str,Enum):
     partially_reconciled="PARTIALLY_RECONCILED"
     reconciled="RECONCILED"
     exception="EXCEPTION"
+
+class CreditApprovalStatus(str,Enum):
+    pending="PENDING"
+    approved="APPROVED"
+    rejected="REJECTED"
+
+class CreditApprovalDecisionRequest(BaseModel):
+    reviewed_by: str = Field(min_length=1, max_length=255)
+    decision_reason: str = Field(min_length=1)
+
+    @field_validator("reviewed_by", "decision_reason")
+    @classmethod
+    def require_non_whitespace(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must contain non-whitespace characters")
+        return value
 
 class PaymentMethod(str,Enum):
     credit_card="CREDIT_CARD"
@@ -87,6 +104,53 @@ class SalesOrderResponse(BaseModel):
     order_status:order_Status
 
     model_config=ConfigDict(from_attributes=True)
+
+class CreditApprovalRequestResponse(BaseModel):
+    approval_id:int
+    order_id:int
+    customer_id:int
+    requested_amount:Money
+    existing_exposure:Money
+    projected_exposure:Money
+    approval_status:CreditApprovalStatus
+    requested_at:datetime
+    reviewed_at:datetime|None
+    reviewed_by:str|None
+    decision_reason:str|None
+
+    model_config=ConfigDict(from_attributes=True)
+
+class CreditApprovalAuditResponse(BaseModel):
+    audit_id:int
+    approval_id:int
+    action:str
+    previous_status:CreditApprovalStatus|None
+    new_status:CreditApprovalStatus
+    performed_by:str|None
+    reason:str|None
+    occurred_at:datetime
+
+    model_config=ConfigDict(from_attributes=True)
+
+class CreditApprovalOrderSummary(BaseModel):
+    order_id:int
+    order_date:date
+    order_amount:PositiveMoney
+    order_status:order_Status
+
+    model_config=ConfigDict(from_attributes=True)
+
+class CreditApprovalCustomerSummary(BaseModel):
+    id:int
+    name:str
+    email:str
+
+    model_config=ConfigDict(from_attributes=True)
+
+class CreditApprovalDetailResponse(CreditApprovalRequestResponse):
+    sales_order:CreditApprovalOrderSummary
+    customer:CreditApprovalCustomerSummary
+    audit_history:list[CreditApprovalAuditResponse]
 
 class InvoiceCreate(BaseModel):
     customer_id:int

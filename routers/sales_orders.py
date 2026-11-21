@@ -1,13 +1,22 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from decimal import Decimal
+from datetime import datetime, timezone
 
-from database import get_db, CustomerDB, SalesOrderDB, InvoiceDB
+from database import (
+    get_db,
+    CustomerDB,
+    SalesOrderDB,
+    InvoiceDB,
+    CreditApprovalRequestDB,
+    CreditApprovalAuditDB,
+)
 from schemas import (
     InvoiceStatus,
     SalesOrderCreate,
     SalesOrderResponse,
     SalesOrderUpdate,
+    CreditApprovalStatus,
     order_Status,
 )
 from services.credit_management import CustomerNotFoundError, calculate_credit_exposure
@@ -53,8 +62,45 @@ def create_sales_orders(order:SalesOrderCreate,db:Session=Depends(get_db)):
         order_status=order_status.value,
     )
 
-    db.add(db_order)
-    db.commit()
+    try:
+        db.add(db_order)
+        db.flush()
+
+        if order_status == order_Status.blocked:
+            now = datetime.now(timezone.utc).replace(tzinfo=None)
+            approval = CreditApprovalRequestDB(
+                order_id=db_order.order_id,
+                customer_id=order.customer_id,
+                requested_amount=order.order_amount,
+                existing_exposure=exposure.total_credit_exposure,
+                projected_exposure=projected_exposure,
+                approval_status=CreditApprovalStatus.pending.value,
+                requested_at=now,
+                reviewed_at=None,
+                reviewed_by=None,
+                decision_reason=None,
+            )
+            db.add(approval)
+            db.flush()
+
+            db.add(CreditApprovalAuditDB(
+                approval_id=approval.approval_id,
+                action="REQUEST_CREATED",
+                previous_status=None,
+                new_status=CreditApprovalStatus.pending.value,
+                performed_by=None,
+                reason=(
+                    f"Projected exposure {projected_exposure} exceeds customer "
+                    f"credit limit {exposure.credit_limit}"
+                ),
+                occurred_at=now,
+            ))
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
     db.refresh(db_order)
 
     return db_order
