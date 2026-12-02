@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
 from database import get_db, CustomerDB, SalesOrderDB, InvoiceDB, PaymentDB
-from schemas import CustomerCreate, CustomerResponse
+from schemas import CustomerCreate, CustomerResponse, CustomerUpdate
 from security import require_api_key
 
 router = APIRouter(
@@ -85,7 +85,7 @@ def delete_customer(customer_id:int,db:Session=Depends(get_db)):
     return {"message": f"Customer with id {customer_id} has been deleted successfully."}
 
 @router.put("/{customer_id}",response_model=CustomerResponse)
-def update_customer(customer_id:int,customer:CustomerCreate,db:Session=Depends(get_db)):
+def update_customer(customer_id:int,customer:CustomerUpdate,db:Session=Depends(get_db)):
     # Here you would typically update customers in a database
 
     #Find existing customer
@@ -99,7 +99,6 @@ def update_customer(customer_id:int,customer:CustomerCreate,db:Session=Depends(g
     customer_db.name=customer.name
     customer_db.country=customer.country
     customer_db.email=customer.email
-    customer_db.credit_limit=customer.credit_limit
     customer_db.payment_terms=customer.payment_terms
 
     #Save changes

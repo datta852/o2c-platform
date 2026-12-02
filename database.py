@@ -1,6 +1,6 @@
 import os
 
-from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, create_engine,Column,Integer,String,Numeric,ForeignKey,UniqueConstraint, Text, event
+from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, create_engine,Column,Integer,String,Numeric,ForeignKey,UniqueConstraint, Text, Index, event
 from sqlalchemy.orm import declarative_base,sessionmaker
 
 DATABASE_URL=os.getenv("DATABASE_URL", "sqlite:///./o2c.db")
@@ -72,6 +72,50 @@ class CreditApprovalAuditDB(Base):
     performed_by=Column(String,nullable=True)
     reason=Column(Text,nullable=True)
     occurred_at=Column(DateTime,nullable=False)
+
+class CreditLimitChangeRequestDB(Base):
+
+    __tablename__="CreditLimitChangeRequests"
+
+    request_id=Column(Integer,primary_key=True,index=True)
+    customer_id=Column(Integer,ForeignKey("Customers.id"),nullable=False)
+    current_credit_limit=Column(Numeric(15,2),nullable=False)
+    requested_credit_limit=Column(Numeric(15,2),nullable=False)
+    exposure_at_request=Column(Numeric(15,2),nullable=False)
+    request_status=Column(String,nullable=False,default="PENDING",server_default="PENDING")
+    requested_by=Column(String,nullable=False)
+    requested_at=Column(DateTime,nullable=False)
+    reviewed_by=Column(String,nullable=True)
+    reviewed_at=Column(DateTime,nullable=True)
+    decision_reason=Column(Text,nullable=True)
+    __table_args__=(
+        CheckConstraint("current_credit_limit >= 0",name="ck_credit_limit_change_current_nonnegative"),
+        CheckConstraint("requested_credit_limit >= 0",name="ck_credit_limit_change_requested_nonnegative"),
+        CheckConstraint("exposure_at_request >= 0",name="ck_credit_limit_change_exposure_nonnegative"),
+        CheckConstraint("request_status IN ('PENDING', 'APPROVED', 'REJECTED')",name="ck_credit_limit_change_status"),
+        Index("uq_credit_limit_change_pending_customer", "customer_id", unique=True,
+              sqlite_where=(request_status == "PENDING"),
+              postgresql_where=(request_status == "PENDING")),
+        Index("ix_credit_limit_change_customer", "customer_id"),
+        Index("ix_credit_limit_change_status", "request_status"),
+    )
+
+class CreditLimitChangeAuditDB(Base):
+
+    __tablename__="CreditLimitChangeAudits"
+
+    audit_id=Column(Integer,primary_key=True,index=True)
+    request_id=Column(Integer,ForeignKey("CreditLimitChangeRequests.request_id"),nullable=False)
+    action=Column(String,nullable=False)
+    previous_limit=Column(Numeric(15,2),nullable=True)
+    new_limit=Column(Numeric(15,2),nullable=True)
+    performed_by=Column(String,nullable=False)
+    reason=Column(Text,nullable=True)
+    occurred_at=Column(DateTime,nullable=False)
+    __table_args__=(
+        CheckConstraint("action IN ('REQUEST_CREATED', 'APPROVED', 'REJECTED')",name="ck_credit_limit_change_audit_action"),
+        Index("ix_credit_limit_change_audit_request_time", "request_id", "occurred_at"),
+    )
 
 class InvoiceDB(Base):
 

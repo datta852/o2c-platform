@@ -50,6 +50,72 @@ class CreditApprovalStatus(str,Enum):
     approved="APPROVED"
     rejected="REJECTED"
 
+class CreditLimitChangeStatus(str, Enum):
+    pending="PENDING"
+    approved="APPROVED"
+    rejected="REJECTED"
+
+
+class CreditLimitChangeRequestCreate(BaseModel):
+    requested_credit_limit: NonNegativeMoney
+    requested_by: str = Field(min_length=1, max_length=255)
+
+    model_config = ConfigDict(extra="forbid")
+
+    @field_validator("requested_by")
+    @classmethod
+    def require_non_whitespace_requester(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must contain non-whitespace characters")
+        return value
+
+
+class CreditLimitChangeDecision(BaseModel):
+    reviewed_by: str = Field(min_length=1, max_length=255)
+    decision_reason: str = Field(min_length=1)
+
+    @field_validator("reviewed_by", "decision_reason")
+    @classmethod
+    def require_non_whitespace_decision_fields(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("must contain non-whitespace characters")
+        return value
+
+
+class CreditLimitChangeRequestResponse(BaseModel):
+    request_id: int
+    customer_id: int
+    current_credit_limit: Money
+    requested_credit_limit: NonNegativeMoney
+    exposure_at_request: Money
+    request_status: CreditLimitChangeStatus
+    requested_by: str
+    requested_at: datetime
+    reviewed_by: str | None
+    reviewed_at: datetime | None
+    decision_reason: str | None
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CreditLimitChangeAuditResponse(BaseModel):
+    audit_id: int
+    request_id: int
+    action: str
+    previous_limit: Money | None
+    new_limit: Money | None
+    performed_by: str
+    reason: str | None
+    occurred_at: datetime
+
+    model_config = ConfigDict(from_attributes=True)
+
+
+class CreditLimitChangeDetailResponse(CreditLimitChangeRequestResponse):
+    audit_history: list[CreditLimitChangeAuditResponse]
+
 class CreditApprovalDecisionRequest(BaseModel):
     reviewed_by: str = Field(min_length=1, max_length=255)
     decision_reason: str = Field(min_length=1)
@@ -77,6 +143,14 @@ class CustomerCreate(BaseModel):
     email:str
     credit_limit:NonNegativeMoney
     payment_terms:PaymentTerms
+
+class CustomerUpdate(BaseModel):
+    name:str
+    country:str
+    email:str
+    payment_terms:PaymentTerms
+
+    model_config=ConfigDict(extra="forbid")
 
 class CustomerResponse(BaseModel):
     id:int

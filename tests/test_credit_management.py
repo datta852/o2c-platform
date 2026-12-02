@@ -682,7 +682,7 @@ class CreditExposureCalculationTests(unittest.TestCase):
         try:
             os.environ["DATABASE_URL"] = database_url
             config = Config(os.path.join(repo_root, "alembic.ini"))
-            command.upgrade(config, "head")
+            command.upgrade(config, "0003_credit_approvals")
             migration_engine = create_engine(database_url)
             tables_before = set(inspect(migration_engine).get_table_names())
             self.assertIn("CreditApprovalRequests", tables_before)
